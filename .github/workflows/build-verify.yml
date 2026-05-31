@@ -1,0 +1,129 @@
+name: Build Verification
+
+on:
+  push:
+    branches: [develop, main, ci-setup, ci-keymapping-fix]
+  pull_request:
+    branches: [develop, main]
+  workflow_dispatch:
+    inputs:
+      build_config:
+        description: 'Build configuration'
+        type: choice
+        options:
+          - Debug
+          - Release
+        default: Debug
+      upload_artifact:
+        description: 'Upload built .app as artifact'
+        type: boolean
+        default: false
+
+env:
+  PROJECT_PATH: PlayCover.xcodeproj
+  SCHEME: PlayCover
+
+jobs:
+  resolve:
+    name: Resolve Dependencies
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Cache Carthage
+        id: carthage-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            Carthage
+            Carthage/Build
+          key: ${{ runner.os }}-carthage-v2-${{ hashFiles('Cartfile.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-carthage-v2-
+
+      - name: Carthage bootstrap
+        if: steps.carthage-cache.outputs.cache-hit != 'true'
+        run: |
+          brew install carthage
+          carthage bootstrap --platform macos --use-xcframeworks --cache-builds
+        env:
+          GITHUB_ACCESS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build:
+    name: Build (${{ github.event.inputs.build_config || 'Debug' }})
+    runs-on: macos-latest
+    needs: resolve
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer 2>/dev/null || true
+          xcodebuild -version
+
+      - name: Restore Carthage
+        uses: actions/cache@v4
+        with:
+          path: |
+            Carthage
+            Carthage/Build
+          key: ${{ runner.os }}-carthage-v2-${{ hashFiles('Cartfile.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-carthage-v2-
+
+      - name: Carthage bootstrap (on cache miss)
+        if: steps.carthage-restore.outputs.cache-hit != 'true'
+        run: |
+          brew install carthage
+          carthage bootstrap --platform macos --use-xcframeworks --cache-builds
+        env:
+          GITHUB_ACCESS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve SPM packages
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project "$PROJECT_PATH" \
+            -scheme "$SCHEME"
+
+      - name: Build
+        run: |
+          mkdir -p build/reports
+          set -o pipefail
+          xcodebuild clean build \
+            -project "$PROJECT_PATH" \
+            -scheme "$SCHEME" \
+            -configuration '${{ github.event.inputs.build_config || 'Debug' }}' \
+            -destination "platform=macOS" \
+            -derivedDataPath Build/DerivedData \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            | tee build.log \
+            | xcpretty --color --report junit --output build/reports/junit.xml
+
+      - name: Upload build logs (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: build.log
+
+      - if: github.event.inputs.upload_artifact == 'true'
+        name: Package .app
+        run: |
+          APP_PATH=$(find Build/DerivedData -name "*.app" -type d | head -1)
+          ditto -c -k --keepParent "$APP_PATH" /tmp/PlayCover-build.zip
+
+      - if: github.event.inputs.upload_artifact == 'true'
+        name: Upload .app
+        uses: actions/upload-artifact@v4
+        with:
+          name: PlayCover-${{ github.sha }}
+          path: /tmp/PlayCover-build.zip
+          retention-days: 7
